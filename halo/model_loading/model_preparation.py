@@ -34,6 +34,7 @@ from halo.models.attention.dsa_indexer import patch_glm5_next_indexer
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.masked_matmul import dsa_matmul_enabled, install_glm5_next_masked_matmul
 from halo.models.attention.prefix_lm import apply_prefix_lm_causal_decoder
+from halo.models.attention.qwen3_flash import install_qwen3_flash_registry
 from halo.models.attention.sdpa_flex_sliding import resolve_flex_sliding_attn_implementation
 from halo.models.attention.selection import (
     fa4_varlen_refusal,
@@ -220,6 +221,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
     if attn_implementation == "flash_attention_4":
+        if model_type_matches(model_config, "qwen3"):
+            install_qwen3_flash_registry()
         patch_transformers_flash_varlen_int_seqlen()
         if fa4_varlen_refusal(model_config):
             install_fa4_varlen_softcap_refusal()

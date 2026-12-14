@@ -9,6 +9,16 @@ Offline GRPO trains on pre-collected, off-policy data: several completions per p
 
 ![Offline GRPO pipeline: per-group advantages at tokenization, then a floored per-token loss with optional k3 KL, normalized by loss_type](../../assets/diagrams/offline_grpo_pipeline.png)
 
+On one CUDA GPU, full fine-tuning of dense Qwen3 with full-logit scoring and zero KL can pack attended tokens and score completion positions only. On the padded path, a multi-row batch gathers attended tokens before each feed-forward layer and restores their positions afterward.
+
+For packed multi-row training, the activation budget accounts for memory PyTorch has reserved but is not using. The model keeps all layers' activations only when the attention and feed-forward estimates fit their caps. Using cache to increase retention also requires at least 8 GiB of driver headroom beyond the estimated activation cost. Longer inputs or low available memory keep selective checkpointing.
+
+The fused Qwen3 query and key backward handles up to 6144 tokens with Halo's pinned Triton rotary kernel. Other backends keep the upstream implementation from 4096 tokens onward.
+
+On the RTX PRO 6000 Blackwell Server Edition, eligible BF16 Liger MLPs with more than 1280 tokens can overlap the down-projection weight gradient with SwiGLU backward. The streams rejoin before returning the gradients. With cuBLASLt 13.8 and 1536 to 6144 aligned token rows, SwiGLU writes the gate and up derivatives side by side. One BF16 product computes both weight gradients. Two separate input products preserve their rounding before addition. Short inputs keep the weight-gradient norm fusion. Unsupported layouts and projections with hooks use the original MLP.
+
+When the input embedding and bias-free output projection share a trainable BF16 weight, the training script can merge their gradients. It reduces repeated token IDs in a compact buffer and adds their contributions to the newly computed output gradient before clipping. This saves a second vocabulary-sized allocation. Evaluation, deterministic mode, adapters, compilation, and distributed training keep the usual embedding backward.
+
 ## Dataset
 
 Three conversational columns. A group is one **row**: put every completion of a prompt in one row, since two rows with the same prompt stay two groups.

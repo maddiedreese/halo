@@ -342,10 +342,17 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
+def test_default_launch_width_by_architecture(capability, major_minor, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _: "unlisted GPU")
     capability(major_minor)
     expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3)} else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
+
+
+def test_rtx_pro_6000_server_launch_width(capability, monkeypatch):
+    capability((12, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _: "NVIDIA RTX PRO 6000 Blackwell Server Edition")
+    assert _tensors_per_launch(torch.device("cuda", 0)) == 16
 
 
 @pytest.mark.parametrize(
@@ -379,7 +386,9 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
     monkeypatch.setattr(
         adamw_bf16,
         "_launch_fused",
-        lambda updates, index, _, __, scale, ___, table_size: launches.append((updates[:], index, scale, table_size)),
+        lambda updates, index, _, __, scale, ___, table_size, write_scaled_grad=False: launches.append(
+            (updates[:], index, scale, table_size)
+        ),
     )
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     # Two full launches of the aligned key go out mid-step and leave it empty; the odd-sized key ends partial.
@@ -524,7 +533,15 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         "grad_scale_ptr": scale_ptr,
         "skip_ptr": "*i1",
         **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            (
+                "HAS_GRAD_SCALE",
+                "WRITE_SCALED_GRAD",
+                "HAS_SKIP",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+            ),
             "constexpr",
         ),
     }
@@ -536,6 +553,7 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         {
             "HAS_GRAD_SCALE": has_scale,
             "HAS_SKIP": has_skip,
+            "WRITE_SCALED_GRAD": False,
             "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH
             if divmod(target.arch, 10) in _MULTI_TENSOR_LAUNCH_CAPABILITIES
             else 1,

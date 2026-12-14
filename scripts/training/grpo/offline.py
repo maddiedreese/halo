@@ -48,6 +48,7 @@ from halo.model_loading.parallel.loader import resolve_policy_attn_implementatio
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.tied_vocabulary import tied_gradients
 from halo.runtime.collectives import barrier
 from halo.trainers.grpo.offline.offline_rules import (
     forwards_rows_alone,
@@ -296,12 +297,13 @@ def main():
         is_vlm=is_vlm,
     )
     trainer.export_processing_class = export_processor
-    run_trainer(
-        trainer,
-        context,
-        method_name="Offline GRPO",
-        extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"],
-    )
+    with tied_gradients(trainer.model, enabled=trainer._compact_qwen3_mlps):
+        run_trainer(
+            trainer,
+            context,
+            method_name="Offline GRPO",
+            extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"],
+        )
 
 
 if __name__ == "__main__":

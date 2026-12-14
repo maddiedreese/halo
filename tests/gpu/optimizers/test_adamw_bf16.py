@@ -12,6 +12,7 @@ from halo.kernels.lowp.quantization import cached_fake_quant
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
 from halo.optimizers.muon import build_muon_optimizer
+from tests.common.adamw_bf16_reference import PerParameterAdamWBF16
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.optimizer_state import assert_optimizer_state_bit_exact
 
@@ -453,6 +454,28 @@ def _deferred_vs_prescaled(scale: float, device: str, use_triton: bool):
     return results
 
 
+def test_unchanged_bf16_groups():
+    """Match every rounded bit when a group has no changes or a single changed word."""
+    for length in (4096, 4112, 4113):
+        initial = torch.ones(length, device="cuda", dtype=torch.bfloat16)
+        initial[31::32] = -0.0
+        grad = torch.zeros_like(initial)
+        grad[31::32] = -1.0
+        results = []
+        for optimizer_type in (PerParameterAdamWBF16, AdamWBF16):
+            p = nn.Parameter(initial.clone())
+            optimizer = optimizer_type([("weight", p)], lr=5e-6, weight_decay=0.0)
+            for _ in range(3):
+                p.grad = grad.clone()
+                optimizer.defer_grad_scale(torch.tensor(0.375, device="cuda"))
+                optimizer.step()
+            results.append([p.detach(), optimizer.state[p]["exp_avg"], optimizer.state[p]["exp_avg_sq"]])
+        for ref, actual in zip(*results, strict=True):
+            assert torch.equal(ref.view(torch.int16), actual.view(torch.int16))
+        assert torch.all(results[1][0][31::32] > 0)
+        assert torch.equal(results[1][0][::32], initial[::32])
+
+
 def test_deferred_grad_scale_matches_prescaled_grads():
     """The deferred clip scale equals scaling gradients in place, bit for bit: an fp32 product in the step would pass
     the global norm's run-to-run noise on to the weights. 0.3 is inexact in bf16; 0.25 is exact and passes either
@@ -502,6 +525,44 @@ def test_deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad():
     deferring_opt.step()
     plain_opt.step()
     assert agree(), "a scale deferred before zero_grad reached the next step"
+
+
+def test_paired_gradient_writeback():
+    """Retained aliases and observers must see scaled gradients, with identical weights and moments."""
+    if torch.cuda.get_device_name() != "NVIDIA RTX PRO 6000 Blackwell Server Edition":
+        return
+    gen = torch.Generator(device="cuda").manual_seed(99321)
+    initial = torch.randn((2, 1024, 1024), device="cuda", dtype=torch.bfloat16, generator=gen)
+    raw = torch.randn(initial.shape, device="cuda", dtype=torch.bfloat16, generator=gen)
+    scale = torch.tensor(0.375, device="cuda")
+    results = []
+    for mode in ("separate", "private", "alias", "observer"):
+        a, b = (nn.Parameter(p.clone()) for p in initial)
+        opt = AdamWBF16([("gate", a), ("up", b)])
+        opt._write_scaled_grad = True
+        if mode == "separate":
+            a.grad, b.grad = (g.clone() for g in raw)
+            pairs = ()
+        else:
+            a.grad, b.grad = (g.detach() for g in raw.clone())
+            pairs = ((a, b),)
+        alias = b.grad if mode == "alias" else None
+        opt.defer_grad_scale(scale, discard_if=lambda: mode != "observer", gradient_pairs=pairs)
+        opt.skip_next_step_if(torch.tensor(False, device="cuda"))
+        opt.step()
+        opt.settle_step(False)
+        for p in (a, b):
+            assert ("packed" in opt._states[p]) == (mode in ("separate", "private"))
+        if mode in ("alias", "observer"):
+            assert torch.equal(a.grad, raw[0] * scale)
+            assert torch.equal(b.grad, raw[1] * scale)
+        if alias is not None:
+            assert alias is b.grad
+        states = opt.state
+        results.append([t for p in (a, b) for t in (p.detach(), states[p]["exp_avg"], states[p]["exp_avg_sq"])])
+    for actual in results[1:]:
+        for expected, got in zip(results[0], actual, strict=True):
+            assert torch.equal(expected.view(torch.int16), got.view(torch.int16))
 
 
 def test_state_dict_roundtrip():
@@ -581,6 +642,7 @@ def run(ctx) -> dict:
     print(f"Model size:      {create_model(torch.float32, 'cpu').param_count() / 1e6:.1f}M params")
     checks: dict[str, bool] = {}
     record_check(checks, "dtypes", test_dtypes)
+    record_check(checks, "unchanged_bf16_groups", test_unchanged_bf16_groups)
     record_check(checks, "vs_baselines", test_vs_baselines)
     record_check(checks, "mixed_dtypes", test_mixed_dtypes)
     record_check(checks, "weight_decay_groups", test_weight_decay_groups)
@@ -599,6 +661,7 @@ def run(ctx) -> dict:
         "deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad",
         test_deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad,
     )
+    record_check(checks, "paired_gradient_writeback", test_paired_gradient_writeback)
     record_check(checks, "state_dict_roundtrip", test_state_dict_roundtrip)
     record_check(checks, "restore_replays_the_rounding", test_restore_replays_the_rounding)
     return {"checks": checks}

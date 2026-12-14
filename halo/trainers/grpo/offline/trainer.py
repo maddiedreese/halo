@@ -30,6 +30,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
     ProcessorMixin,
+    Qwen3ForCausalLM,
     Trainer,
     TrainerCallback,
 )
@@ -52,6 +53,7 @@ from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_p
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
+from halo.optimizers.dense_clip import install_dense_clip
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -67,6 +69,7 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss_normalizer,
     offline_token_objective,
 )
+from halo.trainers.grpo.offline.compact_mlp import compact_qwen3_mlps, retain_packed_attention
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
@@ -246,7 +249,23 @@ class OfflineGRPOTrainer(
             preprocess_logits_for_metrics,
             **dist_kwargs,
         )
+        self._compact_qwen3_mlps = (
+            type(model) is Qwen3ForCausalLM
+            and self.parallelism_config.world_size == 1
+            and self.accelerator.device.type == "cuda"
+            and self._scores_full_logits
+            and self.beta == 0
+            and peft_config is None
+            and not args.torch_compile
+            and all(p.requires_grad for p in model.parameters())
+        )
         self._finish_offline_init(train_dataset, eval_dataset)
+
+    def create_optimizer(self, model=None):
+        optimizer = super().create_optimizer(model)
+        if getattr(self, "_compact_qwen3_mlps", False):
+            install_dense_clip(self, optimizer)
+        return optimizer
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
         """The loss-type and PG dispatches branch on these strings, so they are refused here rather than at the first
@@ -349,6 +368,33 @@ class OfflineGRPOTrainer(
             return loss_token_counts_per_row(batch["labels"]).float()
         return batch["completion_attention_mask"].sum(dim=1, dtype=torch.float32)
 
+    def _packed_qwen_layout(self, model, inputs):
+        if (
+            model.config._attn_implementation != "flash_attention_4"
+            or inputs["prompt_attention_mask"].size(0) <= 1
+            or inputs.get(VISION_INPUTS_KEY)
+        ):
+            return None
+        prompt = inputs["prompt_attention_mask"].bool()
+        completion = inputs["completion_attention_mask"].bool()
+        if (
+            not prompt.size(1)
+            or not completion.size(1)
+            or not prompt[:, -1].all()
+            or (prompt[:, :-1] & ~prompt[:, 1:]).any()
+            or (completion[:, 1:] & ~completion[:, :-1]).any()
+            or not completion.any()
+        ):
+            return None
+        mask = torch.cat((prompt, completion), dim=1)
+        rows, columns = mask.nonzero(as_tuple=True)
+        if rows.numel() == mask.numel():
+            return None
+        lengths = mask.sum(dim=1, dtype=torch.int32)
+        boundaries = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+        targets = (columns >= prompt.size(1)).nonzero().flatten()
+        return (rows, columns, boundaries, int(lengths.max()), targets, prompt.size(1))
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Refuses a micro-batch the train loop hands no step share, which would normalize over its own rows alone."""
         if num_items_in_batch is None and self._pp_runner is None:
@@ -357,6 +403,17 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
+        if self._compact_qwen3_mlps and model is self.model:
+            layout = self._packed_qwen_layout(model, inputs)
+            if layout is not None:
+                self._active_qwen_layout = layout
+                try:
+                    with retain_packed_attention(model, layout[0].numel()):
+                        return super().training_step(model, inputs, num_items_in_batch)
+                finally:
+                    del self._active_qwen_layout
+            with compact_qwen3_mlps(model, inputs):
+                return super().training_step(model, inputs, num_items_in_batch)
         return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
@@ -451,6 +508,54 @@ class OfflineGRPOTrainer(
         return input_ids, attention_mask, completion_ids.size(1), batch.get(VISION_INPUTS_KEY, {})
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep, vision_inputs):
+        layout = getattr(self, "_active_qwen_layout", None)
+        if layout is not None and model is self.model and model.training and torch.is_grad_enabled():
+            rows, columns, boundaries, longest, targets, prompt_width = layout
+            device = input_ids.device
+            rows, columns, boundaries, targets = (
+                t.to(device, non_blocking=True) for t in (rows, columns, boundaries, targets)
+            )
+            ids = input_ids[rows, columns].unsqueeze(0)
+            # Real tokens retain their original rotary positions. Explicit cumulative lengths
+            # isolate the examples while the packed stream contains no padding.
+            logits = model(
+                input_ids=ids,
+                position_ids=columns.unsqueeze(0),
+                attention_mask={kind: None for kind in model.config.layer_types},
+                logits_to_keep=targets - 1,
+                use_cache=False,
+                cu_seq_lens_q=boundaries,
+                cu_seq_lens_k=boundaries,
+                max_length_q=longest,
+                max_length_k=longest,
+            ).logits
+            scores = selective_log_softmax(logits, ids.index_select(1, targets))
+            return scores.new_zeros((input_ids.size(0), logits_to_keep)).index_put(
+                (rows[targets], columns[targets] - prompt_width), scores.squeeze(0)
+            )
+        if (
+            getattr(self, "_compact_qwen3_mlps", False)
+            and model is self.model
+            and model.training
+            and torch.is_grad_enabled()
+            and self._scores_full_logits
+            and input_ids.size(0) > 1
+        ):
+            targets = input_ids[:, -logits_to_keep:]
+            rows, cols = attention_mask[:, -logits_to_keep:].nonzero(as_tuple=True)
+            if 0 < rows.numel() < targets.numel():
+                # Qwen slices to the final T+1 hidden states before calling its head. Column 0
+                # is the last prompt state, whose logit predicts the first completion token.
+                def gather_predictors(module, args):
+                    return (args[0][rows, cols].unsqueeze(0),)
+
+                with model.lm_head.register_forward_pre_hook(gather_predictors):
+                    logits = model(
+                        input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
+                    ).logits
+                scores = selective_log_softmax(logits, targets[rows, cols].unsqueeze(0))
+                return scores.new_zeros(targets.shape).index_put((rows, cols), scores.squeeze(0))
+
         if self._scores_full_logits:
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(

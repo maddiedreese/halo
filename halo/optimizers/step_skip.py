@@ -19,6 +19,10 @@ class DeviceStepSkipMixin:
     # Shallow copies, None where a parameter had no entry.
     _state_before_step: list[tuple[Tensor, dict | None]] | None = None
 
+    def _step_states(self):
+        """Internal state for rollback, without materializing public checkpoint views."""
+        return self.state
+
     def skip_next_step_if(self, flag: Tensor) -> None:
         """``flag`` is a 0-dim bool on the parameters' device."""
         self._armed_skip = flag
@@ -34,22 +38,20 @@ class DeviceStepSkipMixin:
                 f"{type(self).__name__}.settle_step: the last step ran without a skip flag, so it recorded no state "
                 f"to return to. Settle as skipped only a step skip_next_step_if armed."
             )
+        states = self._step_states()
         for p, before in before_step:
             if before is None:
-                self.state.pop(p, None)
+                states.pop(p, None)
             else:
-                self.state[p] = before
+                states[p] = before
 
     def _take_step_skip(self, param_groups: list[dict]) -> Tensor | None:
         """A flagged step first records the state of ``param_groups``' parameters for :meth:`settle_step`."""
         flag, self._armed_skip = self._armed_skip, None
+        states = self._step_states() if flag is not None else None
         self._state_before_step = (
             None
             if flag is None
-            else [
-                (p, dict(self.state[p]) if p in self.state else None)
-                for group in param_groups
-                for p in group["params"]
-            ]
+            else [(p, dict(states[p]) if p in states else None) for group in param_groups for p in group["params"]]
         )
         return flag

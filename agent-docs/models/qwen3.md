@@ -8,7 +8,7 @@ Qwen3.5 / Qwen3.6 share the name prefix but use a different `Qwen3_5*` class hie
 
 ## Qwen3 dense
 
-Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no patching.
+Standard transformer with GQA, RoPE, SwiGLU MLP. Halo loads `Qwen3ForCausalLM`. Single-GPU [offline GRPO](../training-methods/grpo/offline.md) can temporarily specialize modules on the training instance.
 
 - FSDP2 is the default under torchrun; under `accelerate launch` the `--config_file` decides.
 - TP runs HF's native `tp_plan="auto"`, which shards attention and MLP.

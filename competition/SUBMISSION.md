@@ -41,7 +41,8 @@ Including loading and shutdown, the process finished 8.88% sooner.
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-offline-grpo-1gpu --point 6144x1
 ```
 
-I budgeted 3 minutes per batch 1 run on one RTX PRO 6000 in Halo 1.3.1.
+This command measures batch 1. I used both batch sizes for the 2.2670× result.
+I budgeted 3 minutes per run on one RTX PRO 6000 in Halo 1.3.1.
 I used a fresh `REF_ROOT` for each checkout and left `HALO_QWEN3_HOST_MOMENTS` unset.
 
 ## What it builds on

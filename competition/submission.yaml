@@ -83,7 +83,7 @@ partner:
   video: ""
 
 # 7. Submission details
-final_review: false
+final_review: true
 trajectories: []
 builds_on:
   - "https://github.com/whitecircle/halo/blob/f46dfdbb0bd1217101ed308fd449485d0602d01e/scripts/benchmarks/reference/configs/qwen3-4b-offline-grpo-1gpu.yaml"  # Halo reference recipe

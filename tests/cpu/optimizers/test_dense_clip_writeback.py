@@ -101,7 +101,42 @@ def test_post_step_observer_and_custom_schedule_keep_writeback():
     assert not _clears_gradients_unread(trainer, optimizer)
 
 
-@pytest.mark.parametrize("observer", ["optimizer", "wrapper", "global", "callback"])
+def test_global_pre_hook_observes_fused_step_inputs_and_the_update_matches_eager_clipping():
+    model = torch.nn.Linear(4, 1, bias=False)
+    p = model.weight
+    reference = torch.nn.Parameter(p.detach().clone())
+    opt = AdamWBF16([("weight", p)])
+    eager = AdamWBF16([("weight", reference)])
+    trainer = SimpleNamespace(
+        optimizer=opt,
+        model_wrapped=model,
+        lr_scheduler=get_constant_schedule(opt),
+        accelerator=SimpleNamespace(clip_grad_norm_=torch.nn.utils.clip_grad_norm_),
+        callback_handler=SimpleNamespace(callbacks=[]),
+    )
+    _install_clip(trainer, opt, [p], None)
+    p.grad = torch.ones_like(p)
+    reference.grad = p.grad.clone()
+    norm = torch.nn.utils.clip_grad_norm_([reference], 1)
+    eager.step()
+    inputs = []
+
+    def observe(optimizer, args, kwargs):
+        inputs.append((p.grad.clone(), optimizer._grad_scale))
+
+    with register_optimizer_step_pre_hook(observe):
+        assert trainer.accelerator.clip_grad_norm_([p], 1) == norm
+        opt.step()
+    assert len(inputs) == 1
+    grad, scale = inputs[0]
+    assert torch.equal(grad, torch.ones_like(p)) and torch.equal(grad * scale, reference.grad)
+    assert opt._grad_scale is None
+    assert torch.equal(p, reference)
+    for key in ("exp_avg", "exp_avg_sq"):
+        assert torch.equal(opt.state[p][key], eager.state[reference][key])
+
+
+@pytest.mark.parametrize("observer", ["optimizer", "wrapper", "callback"])
 def test_pre_step_observer_can_read_and_change_clipped_gradients(observer):
     p = torch.nn.Parameter(torch.ones(4))
     opt = AdamWBF16([("weight", p)])
@@ -124,8 +159,6 @@ def test_pre_step_observer_can_read_and_change_clipped_gradients(observer):
     if observer == "callback":
         callback.on_pre_optimizer_step = observe
         handle = None
-    elif observer == "global":
-        handle = register_optimizer_step_pre_hook(observe)
     else:
         handle = trainer.optimizer.register_step_pre_hook(observe)
     try:

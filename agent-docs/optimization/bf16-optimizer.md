@@ -71,7 +71,9 @@ The compiled FMA association of an element depends on its register, so a launch 
 
 `defer_grad_scale(coef)` hands the step a device scalar that the kernel multiplies into each gradient as it reads it. The EP clip uses it in place of a `_foreach_mul_` over every gradient, whose fp32-scalar-on-bf16 form runs one unvectorized kernel per parameter. It does so whenever the optimizer exposes the hook and the optimizer's parameters with gradients are exactly the clipped ones. The gradients stay unscaled until the step, and `zero_grad` drops a scale no step consumed. So a `TrainerCallback.on_pre_optimizer_step`, which Hugging Face documents as running after clipping, sees the unclipped gradients. The reported `grad_norm` is the pre-clip norm either way.
 
-The single-GPU dense Qwen3 path can omit clipped-gradient writes when nothing reads them before clearing. Two detached MLP gradients can qualify together if they occupy distinct halves of one allocation. A retained tensor, storage alias or post-step observer keeps writeback enabled for both.
+For single-GPU dense Qwen3, a trainer callback or an optimizer instance pre-hook that runs before the update selects eager clipping. Process-wide pre-hooks see the inputs to the fused step, so gradients still carry their original values when scaling is deferred. Register an instance pre-hook when code needs to read or change clipped gradients.
+
+This path can omit clipped-gradient writes when nothing reads them before clearing. Two detached MLP gradients can qualify together if they occupy distinct halves of one allocation. A retained tensor, storage alias or post-step observer keeps writeback enabled for both.
 
 `skip_next_step_if(flag)` (`halo/optimizers/step_skip.py`) hands the next step a 0-dim device bool. With the flag set, the fused kernel steps no block and the eager bf16 path keeps every old value. The fp32 path carries the flag in its own ops: decay factors of one, an infinite `eps` and the gradient selected to -0.0, one select per parameter. Its weights and moments keep their values, though a -0.0 weight can turn +0.0.
 

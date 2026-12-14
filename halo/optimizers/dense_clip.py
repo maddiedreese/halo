@@ -50,9 +50,11 @@ def _install_clip(trainer, optimizer, parameters, plan):
     def clip(params, max_norm, norm_type=2):
         nonlocal reported
         params = list(params)
+        # Process-wide optimizer hooks see the inputs to AdamWBF16.step, including
+        # its pending scale. An instance hook or a Trainer callback can instead
+        # require the clipped values before the optimizer takes control.
         if (
             norm_type != 2
-            or torch_optimizer._global_optimizer_pre_hooks
             or optimizer._optimizer_step_pre_hooks
             or getattr(trainer.optimizer, "_optimizer_step_pre_hooks", None)
             or any(

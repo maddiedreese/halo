@@ -1,107 +1,64 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
-#
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
-
 schema: 1
 
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
-
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
+# 1. Submission
 track: "opt-hf"
-
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
 partner_tracks: []
-
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
-
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
-
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
+title: "Faster full-parameter Qwen3-4B training on one GPU"
+description: >-
+  I sped up full-parameter offline GRPO in Halo by skipping padding, scoring only
+  answer tokens and saving intermediate results when GPU memory allowed.
+  I overlapped independent gradient calculations and fused gradient scaling with
+  the AdamWBF16 update. I kept the training examples, their order and the loss
+  function unchanged. In a separate mode I reconstructed selected weight
+  gradients exactly from their factors and compressed Adam's moments losslessly.
 base_commit: "f46dfdbb0bd1217101ed308fd449485d0602d01e"
 
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image of the release base_commit is on (1.3.0 before the
-# branch moved to 1.3.1, 1.3.1 after), on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
+# 2. Reproduce one reference point on each revision
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure qwen3-4b-offline-grpo-1gpu --point 6144x1"
+  config: "scripts/benchmarks/reference/configs/qwen3-4b-offline-grpo-1gpu.yaml"
+  gpus: 1
+  hardware: "RTX 6000 PRO"
+  minutes: 3
 
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
+# 3. Unchanged output from Halo's reference report
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: samples per second per GPU, geometric mean over the reference row's points
+  unit: samples/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 7.14
+  value: 16.2
+  conditions: 'reference row qwen3-4b-offline-grpo-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded
+    warm-up launch per side per point, 3 interleaved repeats per side, base f46dfdbb0bd1217101ed308fd449485d0602d01e, gain
+    2.2670 (+126.70%): the geometric mean of the speedups of the 2 points both sides fit, a point within noise counted as
+    1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
+    allocated GiB, base/head: seq 6k, batch 1 31.4/30.4; seq 6k, batch 8 31.4/46.2. Median seconds from launch to the end
+    of step 1, base/head: seq 6k, batch 1 55.9/55.8; seq 6k, batch 8 56.2/55.4. Median seconds from launch to the start of
+    the measured window, base/head: seq 6k, batch 1 56.7/56.3; seq 6k, batch 8 59.5/56.6. Step-1 gradient norm, the base''s
+    median and range and the head''s median, printed and not judged: seq 6k, batch 1 3.3 (3.3 to 3.3)/3.3; seq 6k, batch 8
+    1.7 (1.7 to 1.7)/1.7. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
+    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k,
+    batch 1 398/398, as the first base repeat; seq 6k, batch 8 398/398, as the first base repeat.'
+  points:
+  - label: seq 6k, batch 1
+    baseline: 5.38
+    value: 10.2
+  - label: seq 6k, batch 8
+    baseline: 9.47
+    value: 25.6
 
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
+# 4. Optimization
 optimization:
-  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # A reference row gives it (README, "Measuring an optimization").
-  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
-  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
   category: "other"
-  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
-  # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
-                    # optimization, with a link to your writeup. Recommended for your final submission.
+  dataset: "openbmb/UltraFeedback"
+  subset: "train"
+  dataset_reason: >-
+    I used ultrachat.jsonl from UltraFeedback's train split. Halo selects prompts
+    with four scored answers for offline GRPO. FineWeb lacks those scores.
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
+# 5. Post-training
 finetune:
   checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
@@ -125,44 +82,65 @@ partner:
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
+# 7. Submission details
 final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: [{name: "Codex", model: "GPT-6"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
+builds_on:
+  - "https://github.com/whitecircle/halo/blob/f46dfdbb0bd1217101ed308fd449485d0602d01e/scripts/benchmarks/reference/configs/qwen3-4b-offline-grpo-1gpu.yaml"  # Halo reference recipe
+  - "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/tree/cdbee75f17c01a7cc42f958dc650907174af0554"  # Qwen3-4B
+  - "https://huggingface.co/datasets/openbmb/UltraFeedback/blob/40b436560ca83a8dba36114c22ab3c66e43f6d5e/ultrachat.jsonl"  # UltraFeedback
+  - "https://github.com/huggingface/transformers"  # Transformers
+  - "https://github.com/linkedin/Liger-Kernel"  # Liger-Kernel
+  - "https://github.com/unslothai/unsloth"  # Unsloth
+  - "https://github.com/pytorch/pytorch"  # PyTorch
+  - "https://github.com/Dao-AILab/flash-attention"  # FlashAttention 4
+  - "https://github.com/triton-lang/triton"  # Triton
+  - "https://docs.nvidia.com/cuda/cublas/"  # cuBLASLt
+  - "https://arxiv.org/abs/2410.20650"  # NeuZip
+  - "https://arxiv.org/abs/2603.17435"  # ZipServ
+  - "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/"  # NVIDIA’s scheduling guide
+writeup: "https://huggingface.co/spaces/maddiedreese/halo-qwen3-4b"
+artifacts:
+  - "competition/artifacts/qwen3-4b/result.json"
+  - "competition/artifacts/qwen3-4b/score.log"
+  - "competition/artifacts/qwen3-4b/launches.zip"
+  - "competition/artifacts/qwen3-4b/timing.json"
+  - "competition/artifacts/qwen3-4b/cold.json"
+agents:
+  - {name: "Codex", model: "GPT-6.2 Astra"}
+  - {name: "Codex", model: "GPT-6.3 Astra"}
+notes: >-
+  I ran Halo 1.3.1 on one Qualia NVIDIA RTX PRO 6000 Blackwell Server Edition
+  with 96 GB. The 6144-token completion limit is a ceiling. The reference score
+  uses both batch sizes with HALO_QWEN3_HOST_MOMENTS unset. Halo calculates
+  the gain before rounding the displayed rates. The slowest of four clean
+  batch 1 commands took 142.54 seconds with empty caches. I rounded the
+  per-command budget up to 3 minutes. The four launches with fresh clones
+  took 555.56 seconds in total. The full comparison took 1537.90 seconds
+  with cached inputs. The GPU and image were ready in both tests.
+  I included the original report and all 16 launch records in launches.zip.
+  I omitted three printed dataset examples per launch from the text logs.
+  The result, report, recordings and configs
+  are unchanged. The writeup links the separate memory study and test results.
+limitations: >-
+  At batch 8, retaining activations raised peak allocation from 31.4 to 46.2 GiB.
+  I tested a 24 GiB budget on the same 96 GB GPU. I did not test a physical
+  24 GB card. Host memory and bandwidth matter. With the cap, the 100-step
+  loop took 1.09% longer and steps over 900 tokens in the 500-step sample
+  averaged 1.64% longer than unrestricted stock. I disabled checkpoint saves.
+  Restoring populated Adam state disables compression and prefetch.
+  Four convention tests failed for both revisions on Qualia and passed on
+  ARM64 Linux. I measured these speedups only on Qwen3-4B with one GPU.
 extra:
   model: "Qwen/Qwen3-4B-Instruct-2507"
   reference_row: "qwen3-4b-offline-grpo-1gpu"
+  model_revision: "cdbee75f17c01a7cc42f958dc650907174af0554"
+  dataset_revision: "40b436560ca83a8dba36114c22ab3c66e43f6d5e"
+  dataset_file: "ultrachat.jsonl"
+  tested_commit: "c7bc9a84b01f65466e0b314e21127679666cc0b0"
+  branch: "qwen3-single-gpu"
+  batch_1_speedup: "1.901×"
+  batch_8_speedup: "2.703×"
+  supplementary: "Batch 1, 24 GiB budget vs unrestricted stock, 500 steps. Training 93.99 to 78.90 s, 16.1% sooner. Full process 149.16 to 135.92 s, 8.88% sooner. Peak allocation 31.43 to 21.05 GiB, down 33.05%."
+  software: "Halo 1.3.1, PyTorch 2.11.0+cu130, Transformers 5.26.0, Liger-Kernel 0.8.4, FlashAttention 4, Triton 3.6.0, cuBLASLt 13.8"
+  attribution: "I adapted the Qwen3 decoder from Transformers and reused Liger-Kernel's SwiGLU backward and rounding conventions. Liger credits Unsloth and Yanning Chen. NeuZip and ZipServ informed exponent separation. NVIDIA's wave quantization guide informed scheduling."

@@ -1,0 +1,80 @@
+{
+  "head_commit": "c7bc9a84b01f65466e0b314e21127679666cc0b0",
+  "base_commit": "f46dfdbb0bd1217101ed308fd449485d0602d01e",
+  "geometric_mean_speedup": 2.2670099317604495,
+  "descriptive_geometric_means_by_repeat_index": [
+    2.266944881465276,
+    2.2636137549949225,
+    2.2690140118680855
+  ],
+  "prepared_seconds_including_local_clone_and_launcher": 1537.900727,
+  "kit_wall_seconds": 1532.4,
+  "summed_launch_seconds": 1502.0,
+  "prepared_under_1800_seconds": true,
+  "discarded_warmup_launches": 4,
+  "measured_launches": 12,
+  "measured_from_step": 6,
+  "through_step": 100,
+  "points": {
+    "6144x1": {
+      "batch": 1,
+      "speedup": 1.9010955003148917,
+      "noise_margin": 0.01,
+      "within_noise": false,
+      "base": {
+        "repeat_ms_per_step": [
+          185.987362273801,
+          185.8059331789455,
+          186.19610692617962
+        ],
+        "sample_sd_ms": 0.1952461691418751,
+        "ms_per_step_at_median_rate": 185.987362273801,
+        "median_samples_per_second_per_gpu": 5.376709405275889,
+        "peak_allocated_gib": 31.43467426300049,
+        "peak_reserved_gib": 32.037109375
+      },
+      "head": {
+        "repeat_ms_per_step": [
+          97.8316777052992,
+          97.98183626325657,
+          97.77820090524695
+        ],
+        "sample_sd_ms": 0.1055736075789235,
+        "ms_per_step_at_median_rate": 97.8316777052992,
+        "median_samples_per_second_per_gpu": 10.22163805687075,
+        "peak_allocated_gib": 30.37404203414917,
+        "peak_reserved_gib": 31.208984375
+      }
+    },
+    "6144x8": {
+      "batch": 8,
+      "speedup": 2.703353950314045,
+      "noise_margin": 0.01,
+      "within_noise": false,
+      "base": {
+        "repeat_ms_per_step": [
+          844.8590580631342,
+          844.9456515471531,
+          844.9075454525499
+        ],
+        "sample_sd_ms": 0.043400331897366654,
+        "ms_per_step_at_median_rate": 844.9075454525499,
+        "median_samples_per_second_per_gpu": 9.46849160367604,
+        "peak_allocated_gib": 31.434839248657227,
+        "peak_reserved_gib": 34.94921875
+      },
+      "head": {
+        "repeat_ms_per_step": [
+          312.5404815578804,
+          312.7073795473207,
+          312.5096174316384
+        ],
+        "sample_sd_ms": 0.10639344244129684,
+        "ms_per_step_at_median_rate": 312.5404815578804,
+        "median_samples_per_second_per_gpu": 25.596684180312987,
+        "peak_allocated_gib": 46.16188144683838,
+        "peak_reserved_gib": 46.439453125
+      }
+    }
+  }
+}

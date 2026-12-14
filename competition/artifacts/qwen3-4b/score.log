@@ -1,0 +1,24 @@
+[compare] scratch root /scratch/reference (from REF_ROOT)
+[compare] qwen3-4b-offline-grpo-1gpu: 12 measured launches and 4 discarded warm-up launches, each a model load and 100 steps. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /scratch/reference/recert-c7bc9a84b01f/6144x1/warm-up-head
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /scratch/reference/recert-c7bc9a84b01f/6144x1/warm-up-base
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /scratch/reference/recert-c7bc9a84b01f/6144x1/base-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /scratch/reference/recert-c7bc9a84b01f/6144x1/head-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /scratch/reference/recert-c7bc9a84b01f/6144x1/head-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /scratch/reference/recert-c7bc9a84b01f/6144x1/base-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /scratch/reference/recert-c7bc9a84b01f/6144x1/base-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /scratch/reference/recert-c7bc9a84b01f/6144x1/head-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /scratch/reference/recert-c7bc9a84b01f/6144x8/warm-up-base
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /scratch/reference/recert-c7bc9a84b01f/6144x8/warm-up-head
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /scratch/reference/recert-c7bc9a84b01f/6144x8/head-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /scratch/reference/recert-c7bc9a84b01f/6144x8/base-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /scratch/reference/recert-c7bc9a84b01f/6144x8/base-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /scratch/reference/recert-c7bc9a84b01f/6144x8/head-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /scratch/reference/recert-c7bc9a84b01f/6144x8/head-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /scratch/reference/recert-c7bc9a84b01f/6144x8/base-3
+qwen3-4b-offline-grpo-1gpu: base f46dfdbb0bd1, head c7bc9a84b01f
+point                   base samples/s/GPU  head samples/s/GPU  speedup  base GiB  head GiB  checks
+seq 6k, batch 1                       5.38                10.2    1.901      31.4      30.4  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+seq 6k, batch 8                       9.47                25.6    2.703      31.4      46.2  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+gain (geometric mean over 2 of 2 points): 2.267 (+126.7%, 2 points outside noise)
+[compare] wrote /scratch/reference/recert-c7bc9a84b01f/result.json

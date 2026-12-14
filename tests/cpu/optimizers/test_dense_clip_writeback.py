@@ -8,7 +8,8 @@ from transformers import TrainerCallback
 from transformers.optimization import get_constant_schedule
 
 from halo.optimizers.adamw_bf16 import AdamWBF16, _private_gradient, _private_pair
-from halo.optimizers.dense_clip import _clears_gradients_unread, _install_clip
+from halo.optimizers.dense_clip import _clears_gradients_unread, _install_clip, install_dense_clip
+from halo.optimizers.qwen3_staging import _host_projections, _prefetch_on_backward, _resident_projections
 
 
 def test_retained_grad_tensor_view_and_storage_require_writeback():
@@ -138,6 +139,95 @@ def test_pre_step_observer_can_read_and_change_clipped_gradients(observer):
     finally:
         if handle is not None:
             handle.remove()
+
+
+@pytest.mark.parametrize("case", ["subset", "duplicate", "foreign", "sparse"])
+def test_unsupported_staging_leaves_original_clipping_intact(case, monkeypatch, caplog):
+    model = torch.nn.Embedding(4, 2, sparse=True) if case == "sparse" else torch.nn.Linear(2, 2)
+    opt = AdamWBF16(model.named_parameters())
+    params = opt.param_groups[0]["params"]
+    if case == "subset":
+        params.pop()
+    elif case == "duplicate":
+        params.append(params[0])
+    elif case == "foreign":
+        params[0] = torch.nn.Parameter(params[0].clone())
+    original = torch.nn.utils.clip_grad_norm_
+    trainer = SimpleNamespace(model=model, accelerator=SimpleNamespace(scaler=None, clip_grad_norm_=original))
+    monkeypatch.setenv("HALO_QWEN3_HOST_MOMENTS", "1")
+    install_dense_clip(trainer, opt)
+    assert ("sparse embedding" if case == "sparse" else "exactly once") in caplog.text
+    assert trainer.accelerator.clip_grad_norm_ is original
+    assert not opt._write_scaled_grad and opt._host is None
+
+
+def test_host_moments_require_owned_cuda_parameters_and_fresh_fused_optimizer():
+    p = torch.nn.Parameter(torch.ones(8, dtype=torch.bfloat16))
+    opt = AdamWBF16([("gate", p)])
+    with pytest.raises(ValueError, match="owned"):
+        opt.enable_host_moments([])
+    with pytest.raises(ValueError, match="owned"):
+        opt.enable_host_moments([torch.nn.Parameter(p.clone())])
+    with pytest.raises(ValueError, match="CUDA"):
+        opt.enable_host_moments([p])
+    with pytest.raises(ValueError, match="fused"):
+        AdamWBF16([("gate", p)], use_triton=False).enable_host_moments([p])
+    assert opt._host is None
+    opt.step()
+    with pytest.raises(ValueError, match="fresh"):
+        opt.enable_host_moments([p])
+
+
+def test_host_selection_accounts_for_other_parameters_and_whole_layers():
+    # Meta tensors exercise the real memory arithmetic without allocating model storage.
+    weights = tuple(torch.empty((2560, 9728), dtype=torch.bfloat16, device="meta") for _ in range(108))
+    other = torch.empty(4_022_468_096 - sum(p.numel() for p in weights), dtype=torch.bfloat16, device="meta")
+    parameters = (*weights, other)
+    gib = 2**30
+    assert _host_projections(parameters, weights, 14 * gib) == weights
+    assert _host_projections(parameters, weights, 15 * gib) == weights[3:]
+    assert _host_projections(parameters, weights, 16 * gib) == weights[9:]
+    assert _host_projections(parameters, weights, 80 * gib) == weights[9:]
+    assert _host_projections(weights[:3], weights[:3], 16 * gib) == weights[:3]
+
+
+def test_resident_payloads_budget_gradients_headers_and_inflight_copies():
+    weights = tuple(torch.empty(2**20, dtype=torch.bfloat16, device="meta") for _ in range(6))
+    embedding = weights[0].new_empty((2**21,))
+    norm = weights[0].new_empty((128,))
+    params = (*weights, embedding, norm)
+    payload = 3 * 2**20 + 4 * (2**20 // 128)
+    # One layer, the embedding and three in-flight projection payloads fit at this exact boundary.
+    pool = 2 * 128 * ((8 * 2**20) // (48 * 128))
+    limit = 2**31 + pool + sum(p.nbytes for p in params) + 2 * norm.nbytes + (3 + 2 + 3) * payload
+    assert _resident_projections(params, weights, limit - 1) == (weights, {embedding})
+    assert _resident_projections(params, weights, limit) == (weights[3:], {*weights[:3], embedding})
+    assert _resident_projections(params, weights, 2 * limit) == (weights[3:], {*weights[:3], embedding})
+    assert _resident_projections(params, (norm, *weights[:2]), limit) == ((norm, *weights[:2]), ())
+
+
+def test_prefetch_starts_on_backbone_backward_and_preserves_gradient():
+    calls = []
+
+    class Recorder:
+        def prefetch_host_moments(self):
+            calls.append("read")
+
+    class Backbone(torch.nn.Module):
+        def forward(self, x):
+            return (x.square(),)
+
+    backbone = Backbone()
+    opt = Recorder()
+    _prefetch_on_backward(backbone, opt)
+    x = torch.tensor([2.0, 3.0], requires_grad=True)
+    (hidden,) = backbone(x)
+    assert not calls
+    hidden.sum().backward()
+    assert calls == ["read"]
+    assert torch.equal(x.grad, 2 * x.detach())
+    backbone.eval()(x)[0].sum().backward()
+    assert calls == ["read"]
 
 
 if __name__ == "__main__":

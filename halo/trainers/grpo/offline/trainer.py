@@ -47,6 +47,7 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -249,6 +250,8 @@ class OfflineGRPOTrainer(
             preprocess_logits_for_metrics,
             **dist_kwargs,
         )
+        self._staged_qwen3_moments = False
+        self._qwen3_storage_budget = None
         self._compact_qwen3_mlps = (
             type(model) is Qwen3ForCausalLM
             and self.parallelism_config.world_size == 1
@@ -259,6 +262,11 @@ class OfflineGRPOTrainer(
             and not args.torch_compile
             and all(p.requires_grad for p in model.parameters())
         )
+        if not self._compact_qwen3_mlps and env_flag("HALO_QWEN3_HOST_MOMENTS"):
+            logger.warning(
+                "HALO_QWEN3_HOST_MOMENTS disabled. Requires single-GPU dense Qwen3 full training "
+                "with full logits, zero KL and no torch.compile."
+            )
         self._finish_offline_init(train_dataset, eval_dataset)
 
     def create_optimizer(self, model=None):
@@ -412,7 +420,9 @@ class OfflineGRPOTrainer(
                         return super().training_step(model, inputs, num_items_in_batch)
                 finally:
                     del self._active_qwen_layout
-            with compact_qwen3_mlps(model, inputs):
+            with compact_qwen3_mlps(
+                model, inputs, staged=self._staged_qwen3_moments, storage_budget=self._qwen3_storage_budget
+            ):
                 return super().training_step(model, inputs, num_items_in_batch)
         return super().training_step(model, inputs, num_items_in_batch)
 

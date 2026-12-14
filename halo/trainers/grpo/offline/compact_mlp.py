@@ -9,11 +9,47 @@ from torch.utils.checkpoint import checkpoint
 
 logger = logging.getLogger(__name__)
 _ACTIVATION_CAP = 24 * 1024**3
+_STAGED_CACHE_LIMIT = 1024**3
+_STAGED_WORKSPACE = 768 * 1024**2
 
 
 @cache
 def _report_retention():
     logger.info("Retained packed Qwen3 activations using cached CUDA memory")
+
+
+@cache
+def _report_suffix():
+    logger.info("Retained complete output-side Qwen3 layers with staged Adam moments")
+
+
+def _staged_suffix(model, free_bytes, layer_bytes, storage=None, head_bytes=0):
+    """Bound short-row activations by the gradients that replace them during backward."""
+    weight = model.model.embed_tokens.weight
+    projection = model.config.hidden_size * model.config.intermediate_size * weight.element_size()
+    if layer_bytes <= 0:
+        return 0
+    cached = torch.cuda.memory_reserved(weight.device) - torch.cuda.memory_allocated(weight.device)
+    # Require room in the existing pool for gradients and two pairs of staged moments.
+    required = 4 * projection
+    for parameter in model.parameters():
+        if parameter.grad is not None or parameter.dtype != torch.bfloat16 or parameter.device != weight.device:
+            return 0
+        required += parameter.numel() * parameter.element_size()
+    if storage is not None:
+        # Forward has to fit *before* any old payloads can leave. At the
+        # backward peak we can also count the bytes returned to pinned RAM.
+        available = cached + free_bytes - _STAGED_WORKSPACE
+        gradients = required - storage.saved_bytes
+        if gradients <= 0 or available - storage.payload_delta < gradients:
+            return 0
+        forward = available - max(0, storage.payload_delta) - max(2 * _STAGED_WORKSPACE, head_bytes)
+        credit = min(gradients - _STAGED_WORKSPACE, forward, 3 * 1024**3)
+        return min(len(model.model.layers), max(0, credit) // layer_bytes)
+    if free_bytes < _STAGED_WORKSPACE or layer_bytes > 3 * projection or cached < required:
+        return 0
+    credit = min(_STAGED_CACHE_LIMIT, cached // 8)
+    return min(len(model.model.layers), (free_bytes // 2 + credit) // layer_bytes)
 
 
 def _cache_fits(device, free_bytes, attention_bytes, mlp_bytes):
@@ -29,6 +65,18 @@ def _cache_fits(device, free_bytes, attention_bytes, mlp_bytes):
     cached = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
     available = free_bytes + cached
     return attention_bytes <= available // 3 and total <= available // 2
+
+
+def _suspend_layer_checkpoint(layer, restore):
+    """Suspend only the standard non-reentrant checkpoint and return it for submodule reuse."""
+    inner = getattr(layer, "_gradient_checkpointing_func", None)
+    if not layer.gradient_checkpointing or not isinstance(inner, partial):
+        return None
+    if inner.func is not checkpoint or inner.keywords != {"use_reentrant": False}:
+        return None
+    layer.gradient_checkpointing = False
+    restore.callback(setattr, layer, "gradient_checkpointing", True)
+    return inner
 
 
 def _checkpoint_module(module, inner, restore):
@@ -57,22 +105,14 @@ def _checkpoint_attention(model, tokens):
     with ExitStack() as restore:
         if bytes_needed <= cap:
             for layer in layers:
-                inner = getattr(layer, "_gradient_checkpointing_func", None)
-                if not (
-                    layer.gradient_checkpointing
-                    and isinstance(inner, partial)
-                    and inner.func is checkpoint
-                    and inner.keywords == {"use_reentrant": False}
-                ):
-                    continue
-                _checkpoint_module(layer.self_attn, inner, restore)
-                layer.gradient_checkpointing = False
-                restore.callback(setattr, layer, "gradient_checkpointing", True)
+                inner = _suspend_layer_checkpoint(layer, restore)
+                if inner is not None:
+                    _checkpoint_module(layer.self_attn, inner, restore)
         yield
 
 
 @contextmanager
-def retain_packed_attention(model, tokens, *, include_cache=True):
+def retain_packed_attention(model, tokens, *, include_cache=True, staged=False, storage=None, completion=0):
     """Keep attention and feed-forward activations within the available memory budget."""
     layers = model.model.layers
     weight = model.model.embed_tokens.weight
@@ -89,41 +129,57 @@ def retain_packed_attention(model, tokens, *, include_cache=True):
     mlp_bytes = tokens * weight.element_size() * (4 * config.intermediate_size + 2 * config.hidden_size)
     mlp_budget = min(_ACTIVATION_CAP, max(0, free_bytes // 2 - count * per_layer))
     keep_mlp = min(count, mlp_budget // max(mlp_bytes, 1))
+    start = 0
     original_keep = keep_mlp
+    report = _report_retention
     if (
         include_cache
         and keep_mlp < len(layers)
         and _cache_fits(weight.device, free_bytes, len(layers) * per_layer, len(layers) * mlp_bytes)
     ):
         count = keep_mlp = len(layers)
+    elif staged and not include_cache and keep_mlp < len(layers):
+        layer_bytes = per_layer + mlp_bytes
+        head_bytes = 0
+        if storage is not None:
+            # Reserve the tied gradient and three buffers for completion scores.
+            head_bytes = weight.nbytes + 3 * (completion + 1) * weight.size(0) * weight.element_size()
+            if storage.fused:
+                # Q/K before rotation, QKV and attention output, residuals and
+                # normalization inputs, SwiGLU inputs/product, and FA logsumexp.
+                width = 3 * projection_width + 6 * config.hidden_size + 3 * config.intermediate_size
+                layer_bytes = tokens * (weight.element_size() * width + 4 * config.num_attention_heads)
+        suffix = _staged_suffix(model, free_bytes, layer_bytes, storage, head_bytes)
+        # Backward releases the output layers first, before most weight gradients exist.
+        if suffix >= count and suffix > keep_mlp:
+            start = len(layers) - suffix
+            count = keep_mlp = suffix
+            report = _report_suffix
     with ExitStack() as restore:
-        for index, layer in enumerate(layers[:count]):
-            inner = getattr(layer, "_gradient_checkpointing_func", None)
-            if not (
-                layer.gradient_checkpointing
-                and isinstance(inner, partial)
-                and inner.func is checkpoint
-                and inner.keywords == {"use_reentrant": False}
-            ):
+        for index, layer in enumerate(layers[start : start + count]):
+            inner = _suspend_layer_checkpoint(layer, restore)
+            if inner is None:
                 continue
-            layer.gradient_checkpointing = False
-            restore.callback(setattr, layer, "gradient_checkpointing", True)
             if original_keep <= index < keep_mlp:
-                _report_retention()
+                report()
             if index >= keep_mlp:
                 _checkpoint_module(layer.mlp, inner, restore)
         yield
 
 
 @contextmanager
-def compact_qwen3_mlps(model, inputs):
+def compact_qwen3_mlps(model, inputs, *, staged=False, storage_budget=None):
     """Keep the gather/scatter active through the backward pass's checkpoint recomputations."""
     prompt_mask = inputs["prompt_attention_mask"]
     if prompt_mask.size(0) == 1:
-        tokens = prompt_mask.size(1) + inputs["completion_attention_mask"].size(1)
+        completion = inputs["completion_attention_mask"].size(1)
+        tokens = prompt_mask.size(1) + completion
         policy = _checkpoint_attention
         if model.model.embed_tokens.weight.is_cuda and model.config._attn_implementation == "flash_attention_4":
-            policy = partial(retain_packed_attention, include_cache=False)
+            storage = storage_budget(tokens) if staged and storage_budget is not None else None
+            policy = partial(
+                retain_packed_attention, include_cache=False, staged=staged, storage=storage, completion=completion
+            )
         with policy(model, tokens):
             yield
         return

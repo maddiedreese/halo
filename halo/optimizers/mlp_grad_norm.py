@@ -9,6 +9,8 @@ import triton.language as tl
 
 from halo.models.mlp_backward import install_mlp_backward
 from halo.models.qwen3_decoder import install_qwen3_decoder
+from halo.optimizers.factored_gradient import FactoredGradient
+from halo.optimizers.gradient_budget import plan_storage
 
 logger = logging.getLogger(__name__)
 
@@ -36,18 +38,36 @@ def _weight_gradient(
         b = tl.load(x + t[:, None] * N + n[None, :], t[:, None] < tokens, 0.0)
         acc = tl.dot(tl.trans(a), b, acc)
     rounded = acc.to(tl.bfloat16)
-    tl.store(dw + m[:, None] * N + n[None, :], rounded)
+    if dw is not None:
+        tl.store(dw + m[:, None] * N + n[None, :], rounded)
     # Clip the gradient Adam sees, including the rounding at the BF16 store.
-    values = rounded.to(tl.float32)
-    tl.store(sums + pid, tl.sum(tl.sum(values * values, axis=1), axis=0))
+    if sums is not None:
+        values = rounded.to(tl.float32)
+        tl.store(sums + pid, tl.sum(tl.sum(values * values, axis=1), axis=0))
+
+
+def _write_product(dy, x, dw, sums):
+    m, n = dy.size(1), x.size(1)
+    _weight_gradient[(m * n // (_TILE * _TILE),)](
+        dy, x, dw, sums, dy.shape[0], m, n, _TILE, _GROUP, num_warps=4, num_stages=3
+    )
+    return dw
 
 
 def _gradient(dy, x, weight, sums):
-    dw = torch.empty_like(weight)
-    _weight_gradient[(sums.numel(),)](
-        dy, x, dw, sums, dy.shape[0], *weight.shape, _TILE, _GROUP, num_warps=4, num_stages=3
-    )
-    return dw
+    return _write_product(dy, x, torch.empty_like(weight), sums)
+
+
+def _reconstruct(dy, x):
+    # Repeat exactly the same BF16-rounded contraction used to compute the clipping norm.
+    output = dy.new_empty((dy.size(1), x.size(1)))
+    return _write_product(dy, x, output, None)
+
+
+def _signature(grad):
+    if type(grad) is FactoredGradient:
+        return grad.identity if grad.intact else None
+    return grad.data_ptr(), grad._version
 
 
 class _Projection(torch.autograd.Function):
@@ -110,6 +130,9 @@ class MlpGradNorm:
         self.tiles = self.sums.unbind()
         self.written = {}
         self.reported = False
+        self.factor_rows = 0
+        self.reported_factors = False
+        self.fused_decoder = False
         warmed = set()
         for w in self.weights:
             if w.shape not in warmed:
@@ -121,8 +144,15 @@ class MlpGradNorm:
             module.forward = partial(_project, module=module, plan=self, index=i)
 
     def gradient(self, dy, x, weight, index):
-        dw = _gradient(dy, x, weight, self.tiles[index])
-        self.written[index] = (dw.data_ptr(), dw._version)
+        if self.factor_rows == dy.size(0) and not torch.is_grad_enabled():
+            _write_product(dy, x, None, self.tiles[index])
+            dw = FactoredGradient(dy, x, _reconstruct)
+            if not self.reported_factors:
+                logger.info("Storing exact MLP gradient factors")
+                self.reported_factors = True
+        else:
+            dw = _gradient(dy, x, weight, self.tiles[index])
+        self.written[index] = _signature(dw)
         return dw
 
     def total(self, params, grads):
@@ -134,7 +164,7 @@ class MlpGradNorm:
             len(written) != len(self.weights)
             or len(grads) != len(self.parameters)
             or any(p is not q for p, q in zip(params, self.parameters, strict=True))
-            or any(written[i] != (p.grad.data_ptr(), p.grad._version) for i, p in enumerate(self.weights))
+            or any(written[i] != _signature(p.grad) for i, p in enumerate(self.weights))
         ):
             logger.debug("Recomputing gradient norm after gradient storage or layout changed")
             return torch.nn.utils.get_total_norm(grads, 2)
@@ -145,7 +175,27 @@ class MlpGradNorm:
         rest = torch.stack(torch._foreach_norm([p.grad for p in self.rest], 2.0))
         return torch.linalg.vector_norm(torch.cat((mlp, rest)).index_select(0, self.order), 2.0)
 
+    def storage_budget(self, tokens, optimizer):
+        if (
+            optimizer is None
+            or optimizer._state_exposed
+            or any(p.grad is not None or p._backward_hooks or p._post_accumulate_grad_hooks for p in self.weights)
+        ):
+            return None
+        return plan_storage(
+            tokens, self.weights, optimizer._host, can_factor=tokens <= _MAX_TOKENS, fused=self.fused_decoder
+        )
+
+    def prepare_factors(self, grad, optimizer):
+        # One hidden-state gradient per token. Recheck eligibility after forward.
+        tokens = grad.size(1) if grad.ndim == 3 and grad.size(0) == 1 else 0
+        budget = None if torch.is_grad_enabled() else self.storage_budget(tokens, optimizer)
+        savings = budget.saved_bytes if budget is not None else 0
+        self.factor_rows = tokens if savings else 0
+        optimizer._host.reserve_payloads(optimizer._states, savings)
+
     def _begin(self, model, inputs):
+        self.factor_rows = 0
         self.written.clear()
 
 
@@ -176,5 +226,6 @@ def install_mlp_grad_norm(trainer):
     logger.info("Enabled short-input MLP weight gradient fusion through %d tokens", _MAX_TOKENS)
     plan = MlpGradNorm(model, modules)
     install_mlp_backward([layer.mlp for layer in model.model.layers], _MAX_TOKENS, plan)
-    install_qwen3_decoder(model, _MAX_TOKENS)
+    decoder = install_qwen3_decoder(model, _MAX_TOKENS)
+    plan.fused_decoder = decoder is not None and decoder.qk_ready
     return plan

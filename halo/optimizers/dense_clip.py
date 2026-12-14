@@ -8,8 +8,10 @@ from torch.optim import optimizer as torch_optimizer
 from transformers import TrainerCallback
 from transformers.optimization import _get_constant_lambda
 
+from halo.env import env_flag
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.mlp_grad_norm import install_mlp_grad_norm
+from halo.optimizers.qwen3_staging import attach_prefetch, stage_moments
 
 logger = logging.getLogger(__name__)
 
@@ -80,9 +82,11 @@ def _install_clip(trainer, optimizer, parameters, plan):
     trainer.accelerator.clip_grad_norm_ = clip
 
 
-def _unsupported_reason(trainer, optimizer, parameters):
+def _unsupported_reason(trainer, optimizer, parameters, staging):
     if type(optimizer) is not AdamWBF16 or not optimizer._use_triton or trainer.accelerator.scaler is not None:
         return "requires fused AdamWBF16 without a gradient scaler"
+    if staging and (optimizer._states or optimizer._host is not None):
+        return "requires a fresh optimizer before restoring any checkpoint"
     owned = set(parameters)
     if not owned or len(owned) != len(parameters) or owned != set(trainer.model.parameters()):
         return "the optimizer must own every model parameter exactly once"
@@ -105,10 +109,18 @@ def _unsupported_reason(trainer, optimizer, parameters):
 def install_dense_clip(trainer, optimizer):
     if type(optimizer) is AdamWBF16 and optimizer._write_scaled_grad:
         return
+    staging = env_flag("HALO_QWEN3_HOST_MOMENTS")
     parameters = (
         [p for group in optimizer.param_groups for p in group["params"]] if type(optimizer) is AdamWBF16 else []
     )
-    reason = _unsupported_reason(trainer, optimizer, parameters)
+    reason = _unsupported_reason(trainer, optimizer, parameters, staging)
     if reason:
+        if staging:
+            logger.warning("HALO_QWEN3_HOST_MOMENTS disabled (%s)", reason)
         return
-    _install_clip(trainer, optimizer, parameters, install_mlp_grad_norm(trainer))
+    if staging and not stage_moments(trainer, optimizer, parameters):
+        return
+    plan = install_mlp_grad_norm(trainer)
+    if staging:
+        attach_prefetch(trainer, optimizer, plan)
+    _install_clip(trainer, optimizer, parameters, plan)

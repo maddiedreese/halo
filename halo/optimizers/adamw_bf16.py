@@ -18,6 +18,8 @@ import triton.language as tl
 from torch import Tensor
 
 from halo.optimizers import packed_moments
+from halo.optimizers.factored_gradient import FactoredGradient
+from halo.optimizers.host_moments import HostMoments, RestoredMoments
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -277,14 +279,18 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
 
 
 def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
-    if "packed" in state:
-        # Two N-word views retain the regular launch table. The kernel derives
-        # the escape plane and headers from the first view's address and N.
+    grad = p.grad.expand_product() if type(p.grad) is FactoredGradient else p.grad
+    if "transport" in state:
+        pair = state["transport"]
+        tensors = (p, grad, pair.payload.view(torch.uint16)[: p.numel()], pair.exceptions)
+    elif "packed" in state:
+        # The kernel uses only the first moment offset. The final view can
+        # overlap the first when the exception plane stays on the host.
         n = p.numel()
         words = state["packed"]
-        tensors = (p, p.grad, words[:n], words[n : 2 * n])
+        tensors = (p, grad, words[:n], words[-n:])
     else:
-        tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
+        tensors = (to_local(p), to_local(grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
     seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
@@ -387,16 +393,48 @@ def _fused_adam_bf16_step(
     grad_scale: Tensor | None,
     skip: Tensor | None,
     write_scaled_grad: bool = False,
+    exceptions: Tensor | None = None,
+    pool: packed_moments.ExceptionPool | None = None,
 ) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
+    if pool is not None and len(updates) == 1:
+        update = updates[0]
+        p, grad, first, second = update.tensors
+        if first.dtype == torch.uint16 and (second.is_cpu or exceptions is not None):
+            packed_moments.launch_single(
+                p,
+                grad,
+                first,
+                grad_scale,
+                skip,
+                update.seed,
+                update.hparams,
+                second if second.is_cpu else exceptions,
+                pool,
+            )
+            return
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
     # A pageable copy would synchronize the stream at the step's head.
     index = index.pin_memory().to(device, non_blocking=True)
     hparams = hparams.pin_memory().to(device, non_blocking=True)
-    p, grad, first, _ = updates[0].tensors
+    p, grad, first, second = updates[0].tensors
     if first.dtype == torch.uint16:
-        packed_moments.launch(p, grad, first, index, grad_scale, skip, hparams, len(updates), num_programs)
+        if second.is_cpu:
+            exceptions = second
+        packed_moments.launch(
+            p,
+            grad,
+            first,
+            index,
+            grad_scale,
+            skip,
+            hparams,
+            len(updates),
+            num_programs,
+            exceptions,
+            pool if exceptions is not None else None,
+        )
     else:
         _launch_fused(
             updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device), write_scaled_grad
@@ -406,6 +444,14 @@ def _fused_adam_bf16_step(
 def _private_gradient(parameter: Tensor, *, owners: int = 1) -> bool:
     """Require one gradient owner and exactly the expected storage owners in the pinned PyTorch runtime."""
     grad = parameter.grad
+    if type(grad) is FactoredGradient:
+        return (
+            grad.intact
+            and grad.exclusive
+            and sys.getrefcount(grad) == 3
+            and grad._use_count() == 2
+            and not weakref.getweakrefcount(grad)
+        )
     storage = grad.untyped_storage()
     # Python's three references are the native owner, this local, and getrefcount's argument.
     # Native storage owners include each tensor and the Python storage wrapper.
@@ -522,6 +568,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._reported_discard = False
         self._grad_scale: Tensor | None = None
 
+    _host: HostMoments | None = None
     _state_exposed = False
     _gradient_pairs: tuple[tuple[Tensor, Tensor], ...] = ()
 
@@ -533,6 +580,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         if "packed" in entry:
             entry["exp_avg"], entry["exp_avg_sq"] = packed_moments.unpack(entry["packed"], p)
             del entry["packed"]
+        elif "transport" in entry:
+            m, v = entry["transport"].decode(p)
+            entry["exp_avg"] = HostMoments.allocate(p, m)
+            entry["exp_avg_sq"] = HostMoments.allocate(p, v)
+            del entry["transport"]
 
     @property
     def state(self):
@@ -542,13 +594,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         checkpoint also keeps the standard layout for the rest of training.
         """
         if not self._state_exposed:
+            self._discard_prefetch()
             # A caller can retain even an empty dictionary before the first update.
             for p, entry in self._states.items():
                 self._materialize(p, entry)
             # A pending rollback must keep the same visible moment tensors.
             for p, before in self._state_before_step or ():
-                if before is not None and "packed" in before:
-                    del before["packed"]
+                if before is not None and ("packed" in before or "transport" in before):
+                    before.pop("packed", None)
+                    before.pop("transport", None)
                     before["exp_avg"] = self._states[p]["exp_avg"]
                     before["exp_avg_sq"] = self._states[p]["exp_avg_sq"]
             self._state_exposed = True
@@ -556,7 +610,45 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
     @state.setter
     def state(self, states):
+        # Optimizer.__init__ creates the first mapping. A caller replacing it
+        # later can retain and mutate any moment without going through the getter.
+        if hasattr(self, "_states"):
+            self._discard_prefetch()
+            self._state_exposed = True
         self._states = states
+
+    def enable_host_moments(self, parameters: Iterable[Tensor], *, compact: Iterable[Tensor] = ()) -> None:
+        """Choose the parameters whose BF16 Adam moments stay in pinned RAM before the first step."""
+        if self._states or self._host is not None or not self._use_triton:
+            raise ValueError("Enable host moments once on a fresh fused AdamWBF16 optimizer")
+        self._host = HostMoments(self.param_groups, parameters, compact)
+        logger.info(
+            "Staging BF16 Adam moments for %d tensors from %.3f GiB of host memory",
+            len(self._host.parameters),
+            sum(2 * p.numel() * p.element_size() for p in self._host.parameters) / 2**30,
+        )
+
+    def prefetch_host_moments(self) -> None:
+        """Stage private moments at the start of backward. Public state can change between backward and step."""
+        if self._host is not None and not self._state_exposed and self._state_before_step is None:
+            self._host.prefetch(self._states)
+
+    def _discard_prefetch(self):
+        if self._host is not None and (self._host.pending or self._host.migrating):
+            self._host.finish()
+
+    def load_state_dict(self, state_dict):
+        if self._host is None:
+            return super().load_state_dict(state_dict)
+        self._discard_prefetch()
+
+        # The caller's pre-hooks must see ordinary moment dictionaries. Pin the
+        # final values after those hooks and before PyTorch moves state to CUDA.
+        def stage(optimizer, checkpoint):
+            return optimizer._host.prepare_load(optimizer.param_groups, checkpoint)
+
+        with self.register_load_state_dict_pre_hook(stage):
+            return super().load_state_dict(state_dict)
 
     def __setstate__(self, state):
         # Optimizer.load_state_dict uses __dict__.update, bypassing property setters.
@@ -567,7 +659,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             restored = state.pop("state")
             if restored is not getattr(self, "_states", None):
                 self._state_exposed = bool(restored)
-            self.state = restored
+            if self._host is not None:
+                for p, entry in restored.items():
+                    if isinstance(entry, RestoredMoments):
+                        restored[p] = entry.entry
+            self._discard_prefetch()
+            self._states = restored
         super().__setstate__(state)
 
     def _can_pack(self, p):
@@ -577,14 +674,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             and type(p) in (Tensor, torch.nn.Parameter)
             and p.is_cuda
             and p.dtype == torch.bfloat16
-            and type(p.grad) is Tensor
+            and type(p.grad) in (Tensor, FactoredGradient)
             and p.grad.dtype == torch.bfloat16
             and p.numel() >= 2**20
             and p.numel() % 4096 == 0
             and p.is_contiguous()
             and p.grad.is_contiguous()
             and p.data_ptr() % 16 == 0
-            and p.grad.data_ptr() % 16 == 0
+            and (type(p.grad) is FactoredGradient or p.grad.data_ptr() % 16 == 0)
             and _tensors_per_launch(p.device) == _RTX_PRO_6000_TENSORS_PER_LAUNCH
         )
 
@@ -603,6 +700,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
     def zero_grad(self, set_to_none: bool = True) -> None:
+        self._discard_prefetch()
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
         self._discard_if = None
@@ -623,9 +721,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         paired = {p for a, b in pairs if _private_pair(a, b) for p in (a, b)} if discard_private and pairs else ()
         skipped_stores = 0
         skip = self._take_step_skip(self.param_groups)
+        pool = self._host.pool if self._host is not None else None
+        ready = self._host.prepare_updates(skip) if pool is not None else None
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
+        staged = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -633,15 +734,29 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self._states[p]
                 private = discard_private and p.grad is not None and (p in paired or _private_gradient(p))
+                factored = type(p.grad) is FactoredGradient
+                if factored and not private:
+                    p.grad = p.grad.materialize()
+                    # The early event predates this product. Staging streams must
+                    # wait for the training stream again before they read it.
+                    ready = None
+                promoted = self._host is not None and p in self._host.promoted
+                on_host = self._host is not None and p in self._host.parameters and not promoted
+                compact = promoted or (self._host is not None and p in self._host.compact)
                 use_packed = private and skip is not None and self._can_pack(p)
                 if not state:
                     state["step"] = 0
-                    if use_packed:
+                    if use_packed and (on_host or compact):
+                        state["transport"] = self._host.transport(p)
+                    elif use_packed:
                         state["packed"] = packed_moments.allocate(p)
                     else:
-                        state["exp_avg"] = torch.zeros_like(p)
-                        state["exp_avg_sq"] = torch.zeros_like(p)
+                        allocate = HostMoments.allocate if on_host or compact else torch.zeros_like
+                        state["exp_avg"] = allocate(p)
+                        state["exp_avg_sq"] = allocate(p)
                 elif not use_packed and p.grad is not None:
+                    if "transport" in state:
+                        self._discard_prefetch()
                     self._materialize(p, state)
                 state["step"] += 1
                 if p.grad is None:
@@ -653,13 +768,21 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     if private:
                         write_grad = False
                         skipped_stores += 1
+                    if on_host or (compact and "transport" not in state):
+                        staged.append((p, name, state, group, write_grad))
+                        continue
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
+                        continue
+                    if factored:
+                        # Release the transient product on this stream before reconstructing the next.
+                        _fused_adam_bf16_step([update], grad_scale, skip, write_grad, pool=pool)
+                        del update
                         continue
                     launch = pending[update.group_key, write_grad]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip, write_grad)
+                        _fused_adam_bf16_step(launch, grad_scale, skip, write_grad, pool=pool)
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
@@ -705,7 +828,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         for (_, write_grad), launch in pending.items():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip, write_grad)
+                _fused_adam_bf16_step(launch, grad_scale, skip, write_grad, pool=pool)
+        if staged:
+            self._step_host_moments(staged, grad_scale, skip, ready)
+        else:
+            self._discard_prefetch()
         if skipped_stores and not self._reported_discard:
             logger.info("Omitted clipped-gradient stores for %d of %d tensors", skipped_stores, len(fused_params))
             packed_count = sum("packed" in self._states[p] for p in fused_params)
@@ -716,6 +843,32 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             if grad_scale is not None and self._write_scaled_grad:
                 torch.autograd.graph.increment_version([p.grad for p in fused_params])
         return loss
+
+    def _step_host_moments(self, staged, grad_scale, skip, ready=None):
+        # Each stream reuses its staging pair only after the previous writeback.
+        try:
+            self._host.begin_updates(len(staged), self.param_groups, ready)
+            for i, (p, name, state, group, write_grad) in enumerate(staged):
+                stream, local = self._host.take(i, p)
+                with torch.cuda.stream(stream):
+                    if local is None:
+                        local = self._host.read(p, state)
+                    local["step"] = state["step"]
+                    update = _fused_update(p, name, local, group)
+                    transport = state.get("transport")
+                    if transport is not None:
+                        _fused_adam_bf16_step(
+                            [update], grad_scale, skip, write_grad, transport.exceptions, transport.pool
+                        )
+                        transport.payload.copy_(local["packed"].view(torch.uint8), non_blocking=True)
+                    else:
+                        _fused_adam_bf16_step([update], grad_scale, skip, write_grad)
+                        for key in ("exp_avg", "exp_avg_sq"):
+                            state[key].copy_(local[key], non_blocking=True)
+                    del update, local
+        finally:
+            # Checkpoints and callbacks can read the host state immediately after step.
+            self._host.finish()
 
 
 def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):

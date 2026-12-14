@@ -2,16 +2,21 @@
 """AdamWBF16 with stochastic rounding: bf16 weights and states, loss near fp32 masters, mixed-dtype models."""
 
 import copy
+import io
 import math
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
 from torch.distributed.checkpoint.state_dict import _init_optim_state
 
 from halo.kernels.lowp.quantization import cached_fake_quant
-from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.adamw_bf16 import AdamWBF16, _private_gradient
+from halo.optimizers.factored_gradient import FactoredGradient
 from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
+from halo.optimizers.mlp_grad_norm import _gradient, _reconstruct, _write_product
 from halo.optimizers.muon import build_muon_optimizer
+from halo.optimizers.packed_moments import MomentTransport
 from tests.common.adamw_bf16_reference import PerParameterAdamWBF16
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.optimizer_state import assert_optimizer_state_bit_exact
@@ -565,6 +570,322 @@ def test_paired_gradient_writeback():
             assert torch.equal(expected.view(torch.int16), got.view(torch.int16))
 
 
+def test_host_moments():
+    """Reusing staging buffers and resuming on either device must preserve every rounded bit."""
+    gen = torch.Generator(device="cuda").manual_seed(37)
+    initial = torch.randn((4, 1024, 1024), generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    def build(weights, host):
+        params = [nn.Parameter(w.detach().clone()) for w in weights]
+        opt = AdamWBF16([(f"p{i}", p) for i, p in enumerate(params)], lr=1e-3)
+        if host:
+            opt.enable_host_moments(params[:3])
+        return params, opt
+
+    reference, resident = build(initial, False)
+    runs = {True: build(initial, True)}
+    scale = torch.tensor(0.3, device="cuda")
+    for step, skip in enumerate((True, False, False, True, False, False)):
+        grads = torch.randn(initial.shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+        if skip:
+            grads[0].fill_(float("nan"))
+        else:
+            for i, p in enumerate(reference):
+                p.grad = None if step == 2 and i == 1 else grads[i].clone().mul_(scale)
+            resident.step()
+
+        for host, (params, opt) in runs.items():
+            for i, p in enumerate(params):
+                p.grad = None if step == 2 and i == 1 else grads[i].clone()
+            opt.defer_grad_scale(scale)
+            opt.skip_next_step_if(torch.tensor(skip, device="cuda"))
+            opt.step()
+            opt.settle_step(skip)
+            states = opt.state
+            assert len(states) == len(resident.state)
+            for i, (p, ref) in enumerate(zip(params, reference, strict=True)):
+                assert torch.equal(p.view(torch.int16), ref.view(torch.int16)), (step, host, i)
+                if not states:
+                    continue
+                assert states[p]["step"] == resident.state[ref]["step"]
+                for key in ("exp_avg", "exp_avg_sq"):
+                    moment = states[p][key]
+                    assert moment.dtype == torch.bfloat16
+                    assert moment.is_cpu == (host and i < 3)
+                    expected = resident.state[ref][key].cpu().view(torch.int16)
+                    assert torch.equal(moment.cpu().view(torch.int16), expected), (step, host, i, key)
+
+        if step == 3:
+            weights, opt = runs[True]
+            checkpoint = io.BytesIO()
+            torch.save(opt.state_dict(), checkpoint)
+            for host in (True, False):
+                params, resumed = build(weights, host)
+                checkpoint.seek(0)
+                resumed.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+                runs[host] = params, resumed
+
+
+def test_prefetch_host_moments():
+    """A missing gradient, skipped update or state replacement must never reuse stale moments."""
+    gen = torch.Generator(device="cuda").manual_seed(173)
+    initial = torch.randn((4, 128, 128), generator=gen, device="cuda", dtype=torch.bfloat16)
+    scale = torch.tensor(0.3, device="cuda")
+
+    def build():
+        params = [nn.Parameter(w.clone()) for w in initial]
+        opt = AdamWBF16([(f"p{i}", p) for i, p in enumerate(params)])
+        opt._write_scaled_grad = True
+        return params, opt
+
+    for invalidate in ("expose", "load", "replace", "clear"):
+        reference, resident = build()
+        params, staged = build()
+        staged.enable_host_moments(params[:3])
+        for case in ("init", "update", "missing", "skip", invalidate):
+            assert not staged._host.pending
+            staged.prefetch_host_moments()
+            assert staged._host.pending.keys() == (set() if case == "init" else set(params[:2]))
+            if case == "expose":
+                staged.state[params[0]]["exp_avg"].fill_(0.5)
+                resident.state[reference[0]]["exp_avg"].fill_(0.5)
+                staged.prefetch_host_moments()
+                assert not staged._host.pending
+            elif case == "load":
+                saved = copy.deepcopy(resident.state_dict())
+                saved["state"][0]["exp_avg"].fill_(0.5)
+                staged.load_state_dict(copy.deepcopy(saved))
+                resident.load_state_dict(saved)
+                assert not staged._host.pending
+            elif case == "replace":
+                replacement = {p: entry.copy() for p, entry in staged._states.items()}
+                first = replacement[params[0]]
+                first["exp_avg"] = torch.empty_like(first["exp_avg"], pin_memory=True).fill_(0.5)
+                staged.state = replacement
+                resident.state[reference[0]]["exp_avg"].fill_(0.5)
+                staged.prefetch_host_moments()
+                assert not staged._host.pending
+            elif case == "clear":
+                staged.zero_grad()
+                assert not staged._host.pending
+
+            grads = torch.randn(initial.shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+            skip = case == "skip"
+            if skip:
+                grads[0].fill_(float("nan"))
+            for weights, opt in ((reference, resident), (params, staged)):
+                for i, p in enumerate(weights):
+                    p.grad = None if case == "missing" and i == 0 else grads[i].clone()
+                opt.defer_grad_scale(scale)
+                opt.skip_next_step_if(torch.tensor(skip, device="cuda"))
+                opt.step()
+                opt.settle_step(skip)
+            assert not staged._host.pending
+            for p, ref in zip(params, reference, strict=True):
+                assert torch.equal(p.view(torch.int16), ref.view(torch.int16))
+                if ref.grad is None:
+                    assert p.grad is None
+                else:
+                    assert torch.equal(p.grad.view(torch.int16), ref.grad.view(torch.int16))
+                actual, expected = staged._states[p], resident._states[ref]
+                assert actual["step"] == expected["step"]
+                for key in ("exp_avg", "exp_avg_sq"):
+                    assert torch.equal(actual[key].cpu().view(torch.int16), expected[key].cpu().view(torch.int16))
+
+
+def test_host_update_streams():
+    """Only full updates with enough space borrow the active stream. Backward still reads two pairs."""
+    params = [nn.Parameter(torch.ones(128, device="cuda", dtype=torch.bfloat16)) for _ in range(7)]
+    pair = 2 * params[0].nbytes
+    limit = 768 * 1024**2 + pair
+    for free, width in ((limit - 1, 2), (limit, 3)):
+        opt = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)])
+        opt.enable_host_moments(params)
+        host = opt._host
+        for p in params:
+            p.grad = torch.ones_like(p)
+        opt.step()
+        for count in (6, 7, 7, 6):
+            current = torch.cuda.Stream()
+            current.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(current):
+                opt.prefetch_host_moments()
+                assert set(host.pending) == set(params[:2])
+                with patch.object(torch.cuda, "mem_get_info", return_value=(free, 24 * 1024**3)):
+                    host.begin_updates(count, opt.param_groups)
+                expected = (*host.streams, current) if count == 7 and width == 3 else host.streams
+                for i, p in enumerate(params[:count]):
+                    stream, early = host.take(i, p)
+                    assert stream == expected[i % len(expected)]
+                    assert (early is not None) == (i < 2)
+                host.finish()
+                assert host._updates == host.streams and not host.pending
+
+
+def _check_gradient_storage():
+    # Exercise AccumulateGrad with the same producer and contraction as the short-row optimizer path.
+    class Projection(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, w):
+            ctx.save_for_backward(x)
+            return torch.nn.functional.linear(x, w)
+
+        @staticmethod
+        def backward(ctx, dy):
+            (x,) = ctx.saved_tensors
+            return None, FactoredGradient(dy, x, _reconstruct)
+
+    gen = torch.Generator(device="cuda").manual_seed(4217)
+    options = {"device": "cuda", "dtype": torch.bfloat16, "generator": gen}
+    w = nn.Parameter(torch.randn(1024, 1024, **options))
+    opt = AdamWBF16([("w", w)])
+    opt._write_scaled_grad = True
+    for tokens in (127, 512):
+        opt.zero_grad()
+        x = torch.randn(tokens, 1024, **options)
+        dy = torch.randn(tokens, 1024, **options)
+        sums = torch.empty(64, device=w.device)
+        expected = _gradient(dy, x, w, sums)
+        norm_only = torch.empty_like(sums)
+        _write_product(dy, x, None, norm_only)
+        assert torch.equal(sums, norm_only)
+        Projection.apply(x, w).backward(dy)
+        assert type(w.grad) is FactoredGradient and _private_gradient(w)
+        assert torch.equal(w.grad.expand_product().view(torch.int16), expected.view(torch.int16))
+        opt.defer_grad_scale(torch.tensor(0.5, device=w.device), discard_if=lambda: True)
+        opt.skip_next_step_if(torch.tensor(False, device=w.device))
+        opt.step()
+        opt.settle_step(False)
+        assert w.grad.intact and "packed" in opt._states[w]
+
+
+def _check_prefetched_gradient_writeback():
+    # Two prefetched pairs and a compact parameter enable the early update event.
+    params = [nn.Parameter(torch.ones(128, 128, dtype=torch.bfloat16, device="cuda")) for _ in range(3)]
+    opt = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)])
+    opt.enable_host_moments(params[:2], compact=params[2:])
+    opt._write_scaled_grad = True
+    for p in params:
+        p.grad = torch.ones_like(p)
+    opt.step()
+    opt.prefetch_host_moments()
+    host = opt._host
+    assert len(host.pending) == 2 and host.pool is not None
+
+    # An observable gradient must be expanded on the training stream after that event.
+    a, b = params[:2]
+    factors = a.new_ones((32, 128))
+    a.grad = FactoredGradient(factors, factors, _reconstruct)
+    b.grad = torch.full_like(b, 32)
+    opt.defer_grad_scale(torch.tensor(0.5, device=a.device))
+    opt.skip_next_step_if(torch.tensor(False, device=a.device))
+    with patch.object(host, "begin_updates", wraps=host.begin_updates) as begin:
+        opt.step()
+    opt.settle_step(False)
+    # Assert the wait policy directly so a fast contraction can't hide the race.
+    assert begin.call_args.args[-1] is None
+    assert torch.equal(a.grad, torch.full_like(a, 16))
+    assert torch.equal(opt.state[a]["exp_avg"], opt.state[b]["exp_avg"])
+
+
+def test_host_transport():
+    """All moment bits survive transport, skipped updates and the transition to mutable checkpoint state."""
+    p = nn.Parameter(torch.ones(1024, 1024, device="cuda", dtype=torch.bfloat16))
+    words = torch.arange(p.numel(), device="cuda", dtype=torch.int32).short().view(-1, 128)
+    # Adjacent tiles land exactly on and just beyond the two exponent ranges.
+    m, v = torch.zeros_like(words), torch.zeros_like(words)
+    m[0, -1], v[0, -1] = 15 << 7, 31 << 7
+    m[1, -1], v[2, -1] = 16 << 7, 32 << 7
+    # One low-exponent pair at every lane, including 127. The first moment has a negative sign.
+    m[3:131].fill_(200 << 7).diagonal().fill_(-32768 + (27 << 7) + 23)
+    v[3:131].fill_(231 << 7).diagonal().fill_((52 << 7) + 17)
+    m[131:134].fill_(200 << 7)
+    v[131:134].fill_(231 << 7)
+    m[131, 0], v[132, -1] = 0, 0
+    # Two distinct outlier lanes, negative zero in v and nonfinite values require raw tiles.
+    m[133, 0], v[133, -1] = 0, 0
+    v[134, 0], m[135, 0], v[136, 0] = -32768, 255 << 7, (255 << 7) + 1
+    for compact in (False, True):
+        transport = MomentTransport(p, resident=compact)
+        for first, second in ((words, words.flip(0)), (m, v)):
+            transport.encode(first.view_as(p).view(torch.bfloat16), second.view_as(p).view(torch.bfloat16))
+            torch.cuda.synchronize()
+            a, b = transport.decode(p)
+            assert torch.equal(a.view(torch.int16).view_as(first), first)
+            assert torch.equal(b.view(torch.int16).view_as(second), second)
+        assert transport.mapped_bytes() == transport.exception_bytes() == 6 * 128
+
+    if torch.cuda.get_device_name() != "NVIDIA RTX PRO 6000 Blackwell Server Edition":
+        return
+    _check_gradient_storage()
+    _check_prefetched_gradient_writeback()
+    params = [p, nn.Parameter(torch.ones_like(p)), nn.Parameter(p.new_ones((2048, 1024)))]
+    reference = [nn.Parameter(w.detach().clone()) for w in params]
+    resident = AdamWBF16([(f"w{i}", w) for i, w in enumerate(reference)])
+    staged = AdamWBF16([(f"w{i}", w) for i, w in enumerate(params)])
+    staged.enable_host_moments(params[:1], compact=params[1:])
+    staged._write_scaled_grad = True
+    scale = torch.tensor(0.3, device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(271)
+    for case in ("overflow", "skip", "skip", "missing", "update", "expose", "edit", "restore"):
+        staged.prefetch_host_moments()
+        if case == "restore":
+            saved = copy.deepcopy(staged.state_dict())
+
+            def inspect_checkpoint(optimizer, checkpoint):
+                for state in checkpoint["state"].values():
+                    assert state["exp_avg"].dtype == state["exp_avg_sq"].dtype == torch.bfloat16
+                return checkpoint
+
+            with staged.register_load_state_dict_pre_hook(inspect_checkpoint):
+                staged.load_state_dict(saved)
+            assert not staged._optimizer_load_state_dict_pre_hooks
+        if case == "edit":
+            for opt, weights in ((resident, reference), (staged, params)):
+                for w in weights:
+                    opt.state[w]["exp_avg"].fill_(0.5)
+        skip = case in ("skip", "expose")
+        for w, ref in zip(params, reference, strict=True):
+            if case == "missing" and w is params[1]:
+                w.grad = ref.grad = None
+                continue
+            grad = torch.randn(w.shape, dtype=w.dtype, device=w.device, generator=gen)
+            # Overflow the pool on the first step. Keep the first tile exceptional across updates.
+            tiles = grad.view(-1, 128) if case == "overflow" else grad.view(-1, 128)[:1]
+            tiles[:, :2], tiles[:, 2] = 0, 1
+            if skip:
+                grad.fill_(float("nan"))
+            w.grad, ref.grad = grad.clone(), grad
+        for opt in (resident, staged):
+            opt.defer_grad_scale(scale, discard_if=lambda: opt is staged)
+            opt.skip_next_step_if(torch.tensor(skip, device="cuda"))
+            opt.step()
+            if case == "expose" and opt is staged:
+                exposed = opt.state[params[-1]]["exp_avg"]
+            opt.settle_step(skip)
+        mapped = exceptions = 0
+        public = case in ("expose", "edit", "restore")
+        for w, ref in zip(params, reference, strict=True):
+            assert torch.equal(w.view(torch.int16), ref.view(torch.int16))
+            if not public:
+                pair = staged._states[w]["transport"]
+                assert pair.payload.is_cuda == (w is not p)
+                assert pair.exceptions.is_pinned() and 0 <= pair.mapped_bytes() <= pair.exception_bytes()
+                mapped += pair.mapped_bytes()
+                exceptions += pair.exception_bytes()
+                assert staged._states[w]["step"] == resident.state[ref]["step"]
+                for value, key in zip(pair.decode(w), ("exp_avg", "exp_avg_sq"), strict=True):
+                    assert torch.equal(value.view(torch.int16), resident.state[ref][key].view(torch.int16))
+            else:
+                assert staged.state[w]["exp_avg"].is_pinned()
+        if case == "overflow":
+            assert 0 < mapped < exceptions == sum(w.numel() for w in params)
+        if public:
+            assert_optimizer_state_bit_exact(resident.state_dict(), staged.state_dict())
+            if case == "expose":
+                assert staged.state[params[-1]]["exp_avg"] is exposed
+
+
 def test_state_dict_roundtrip():
     """Save -> deepcopy -> load is bit-exact. ``load_state_dict`` keeps a same-dtype tensor, so the live dict would
     alias."""
@@ -662,6 +983,10 @@ def run(ctx) -> dict:
         test_deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad,
     )
     record_check(checks, "paired_gradient_writeback", test_paired_gradient_writeback)
+    record_check(checks, "host_moments", test_host_moments)
+    record_check(checks, "prefetch_host_moments", test_prefetch_host_moments)
+    record_check(checks, "host_update_streams", test_host_update_streams)
+    record_check(checks, "host_transport", test_host_transport)
     record_check(checks, "state_dict_roundtrip", test_state_dict_roundtrip)
     record_check(checks, "restore_replays_the_rounding", test_restore_replays_the_rounding)
     return {"checks": checks}
